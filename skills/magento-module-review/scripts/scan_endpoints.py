@@ -51,7 +51,7 @@ SINKS = [
     ("obfuscated", "critical", r"(eval|assert)\s*\(\s*(gzinflate|gzuncompress|str_rot13|base64_decode)|(gzinflate|gzuncompress)\s*\(\s*base64_decode", "Obfuscated payload"),
     ("unserialize", "high", r"(?<![\w>:$])unserialize\s*\((?![^;]*allowed_classes)", "Native unserialize without allowed_classes"),
     ("superglobal", "high", r"\$_(?-i:GET|POST|REQUEST|COOKIE|FILES)\b", "Reads a superglobal, bypassing the request object"),
-    ("dynamic-include", "high", r"\b(include|require)(_once)?\s*\(?\s*\$", "Includes a path held in a variable"),
+    ("dynamic-include", "high", r"(?<![\w>:$])(?<!function )(include|require)(_once)?\s*\(?\s*\$", "Includes a path held in a variable"),
     ("sql-concat", "high", r"->\s*(query|fetchAll|fetchRow|fetchOne|fetchCol|fetchPairs|rawQuery|multiQuery)\s*\(\s*(\"[^\"]*(\{\$|\$\w)|'[^']*'\s*\.\s*\$|\"[^\"]*\"\s*\.\s*\$)", "SQL built by string concatenation"),
     ("where-concat", "medium", r"->\s*(where|orWhere|having|order|columns|joinLeft|joinInner)\s*\(\s*(\"[^\"]*(\{\$|\$\w)|'[^']*'\s*\.\s*\$|\"[^\"]*\"\s*\.\s*\$)", "Select clause built by string concatenation"),
     ("tls-verify-off", "high", r"CURLOPT_SSL_VERIFY(PEER|HOST)\s*(,|=>)\s*(false|0)|['\"]verify(peer|_peer|host)?['\"]\s*=>\s*(false|0)|setOption\([^)]*VERIFY[^)]*(false|0)\)", "TLS verification switched off"),
@@ -71,6 +71,16 @@ SINKS = [
 SINKS = [(c, s, re.compile(r, re.I), m) for c, s, r, m in SINKS]
 SECRET = re.compile(r"(?i)(api[_-]?key|secret|passw(or)?d|private[_-]?key|access[_-]?token)\w*['\"]?\s*(=>|=)\s*['\"]([A-Za-z0-9+/_\-]{16,})['\"]")
 PRIVATE_KEY = re.compile(r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----")
+
+
+# Arguments that name public catalog or content objects, not somebody's data.
+CATALOG_ARG = re.compile(r"^(category|product|page|block|brand|store|website|attribute|post|tag|slot|menu|parent)s?_?(id|ids|uid|uids|url|url_key|path)$"
+                         r"|^(url_key|url_path|sku|skus)$", re.I)
+OPEN_MODE = re.compile(r"fopen\s*\(\s*[^;]*,\s*['\"]r[bt]?['\"]\s*\)", re.I)
+USER_WRITE = re.compile(r"->\s*(save|delete|insert\w*|update|setRoleId|setPassword)\s*\(|\b(INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+[`{$'\"\w])", re.I)
+SAFE_SQL_PART = re.compile(r"\.\s*\(?\s*\(int\)\s*\$\w|(?:\.\s*\(?|\{)\s*\$\w[\w>()-]*->\s*(?:quoteIdentifier|quoteInto|quote|getTableName|getTable|getMainTable)\s*\(", re.I)
+LITERAL = r"(?:'[^'$]*'|\"[^\"$]*\"|\d+)"
+LITERAL_TERNARY = re.compile(r"^[^?]+\?\s*" + LITERAL + r"\s*:\s*" + LITERAL + r"\s*;?$", re.S)
 
 
 def blank_comments(src):
@@ -246,13 +256,13 @@ def gql_match(src, i, open_c, close_c):
 
 
 def gql_fields(src):
-    """Yield (type, field, args, return type, directives, line) for root fields."""
+    """Yield (type, field, args, return type, directives, line) for every output type."""
     src = gql_strip(src)
-    for t in re.finditer(r"\b(?:extend\s+)?type\s+(Query|Mutation)\b[^{]*\{", src):
+    for t in re.finditer(r"(?:^|\})\s*(?:extend\s+)?(?:type|interface)\s+(\w+)\b[^{}]*\{", src, re.M):
         end = gql_match(src, t.end() - 1, "{", "}")
         i = t.end()
         while True:
-            m = re.compile(r"\s*,?\s*([A-Za-z_]\w*)\s*").match(src, i, end)
+            m = re.compile(r'\s*,?\s*(?:"(?:\\.|[^"\\])*"\s*)?([A-Za-z_]\w*)\s*').match(src, i, end)
             if not m:
                 break
             name, line, i, args = m.group(1), line_of(src, m.start(1)), m.end(), []
@@ -282,6 +292,15 @@ def parse_args(text):
     text = re.sub(r"@\w+\s*(\((?:\"(?:\\.|[^\"\\])*\"|[^()\"])*\))?", " ", text)
     text = re.sub(r'"(?:\\.|[^"\\])*"', " ", text)
     return re.findall(r"([A-Za-z_]\w*)\s*:\s*[\[A-Za-z]", text)
+
+
+def guard_in(cls):
+    """First auth check in a class. An import of the exception is not a check."""
+    for m in AUTH_HINT.finditer(cls.src):
+        line = cls.src[cls.src.rfind("\n", 0, m.start()) + 1:m.end()]
+        if not re.match(r"\s*use\s+[\w\\]+", line):
+            return f"{m.group(0).strip()} ({cls.rel}:{line_of(cls.src, m.start())})"
+    return None
 
 
 class Scanner:
@@ -362,9 +381,11 @@ class Scanner:
     def collaborators(self, cls):
         """Module classes this one names, with interfaces mapped through di.xml."""
         out = []
-        for name in cls.uses.values():
+        # a class in the same namespace, a trait for example, needs no import
+        near = {cls.resolve(n) for n in re.findall(r"(?<![\w\\$>:])[A-Z]\w*", cls.src)}
+        for name in list(cls.uses.values()) + sorted(near - set(cls.uses.values())):
             c = self.cls(self.preferences.get(name.lower(), name)) or self.cls(name)
-            if c and c is not cls and c.kind != "interface":
+            if c and c is not cls and c.kind != "interface" and c not in out:
                 out.append(c)
         return out
 
@@ -381,9 +402,18 @@ class Scanner:
         chain, _ = self.chain(cls)
         near = chain + [x for c in chain for x in self.collaborators(c)]
         for c in near:
-            m = AUTH_HINT.search(c.src)
-            if m:
-                return f"{m.group(0).strip()} ({c.rel}:{line_of(c.src, m.start())})"
+            hit = guard_in(c)
+            if hit:
+                return hit
+        return None
+
+    def far_auth(self, cls):
+        """A guard two steps away: worth naming, too far to rely on."""
+        first = [x for c in self.chain(cls)[0] for x in self.collaborators(c)]
+        for c in (y for x in first for y in self.chain(x)[0] + self.collaborators(x)):
+            hit = guard_in(c)
+            if hit:
+                return hit
         return None
 
     def writes(self, cls):
@@ -525,6 +555,14 @@ class Scanner:
                 fqcn = re.sub(r"\\+", r"\\", m.group(1)).lstrip("\\") if m else ""
                 cls = self.cls(fqcn)
                 guard = self.has_auth(cls) if cls else None
+                if root not in ("Query", "Mutation"):
+                    if fqcn:
+                        self.add(type="graphql-field", area="graphql", methods=["field"], path=f"{root}.{name}", returns=ret,
+                                 auth="guarded" if guard else "parent decides", guard=guard, handler=fqcn,
+                                 file=cls.rel if cls else rel, line=cls.line if cls else line, declared=f"{rel}:{line}",
+                                 params=args, writes=self.writes(cls) if cls else None, probe="manual",
+                                 probe_reason=f"runs inside every query that returns {root}: check who can reach that type")
+                    continue
                 cache = directives.get("cache")
                 ep = self.add(type="graphql", area="graphql", methods=[root.lower()], path=name, returns=ret,
                               auth="guarded" if guard else "none seen", guard=guard, handler=fqcn or "(none)",
@@ -533,10 +571,19 @@ class Scanner:
                               probe_reason="presence only, through a query that always fails validation")
                 if fqcn and not cls:
                     self.notes.append(f"{rel}:{line}: resolver {fqcn} is not in this module")
+                far = self.far_auth(cls) if cls and not guard else None
+                if far:
+                    ep.update(auth="maybe guarded", guard=far)
+                hint = f"; possible guard two classes away: {far}" if far else ""
+                refs = [a for a in args if OBJECT_ARG.search(a)]
                 if root == "Mutation" and cls and not guard:
-                    self.sig(ep, "gql-mutation-no-auth", "high", "Mutation resolver has no visible auth, ownership or signature check")
-                if root == "Query" and cls and not guard and any(OBJECT_ARG.search(a) for a in args):
-                    self.sig(ep, "gql-object-no-auth", "high", f"Query takes object reference ({', '.join(args)}) with no visible ownership check")
+                    self.sig(ep, "gql-mutation-no-auth", "medium" if far else "high",
+                             "Mutation resolver has no visible auth, ownership or signature check" + hint)
+                if root == "Query" and cls and not guard and refs:
+                    public = all(CATALOG_ARG.search(a) for a in refs)
+                    self.sig(ep, "gql-object-no-auth", "low" if public else "medium" if far else "high",
+                             f"Query takes object reference ({', '.join(refs)}) with no visible ownership check" +
+                             ("; the names look like public catalog data" if public else "") + hint)
                 if root == "Query" and guard and cache is not None and "cacheable" not in cache:
                     self.sig(ep, "gql-private-cached", "high", "Query has an auth check and also @cache: one customer's data may be served to another")
 
@@ -604,7 +651,7 @@ class Scanner:
             if re.search(r"return\s+true\s*;", csrf):
                 self.sig(ep, "csrf-disabled", "medium" if guard else "high",
                          "validateForCsrf returns true" + (f"; possible replacement check: {guard}" if guard else "; no signature or auth check seen"))
-            if re.search(r"(setUrl|_redirect|setRedirect|setPath)\(\s*[^;]*getParam\(", allsrc):
+            if re.search(r"(setUrl|_redirect|setRedirect|setPath)\(\s*[^;,]*getParam\(", allsrc):
                 self.sig(ep, "open-redirect", "medium", "Redirect target comes from a request parameter")
             if ep["path"].startswith("/?") or "?" in ep["path"]:
                 ep.update(probe="manual", probe_reason="front name unknown")
@@ -658,15 +705,21 @@ class Scanner:
             ep = self.add(type="script", area="-", methods=["ANY"], path=rel, auth="none seen", handler="(file)", file=rel,
                           line=1, params=sorted(set(re.findall(r"\$_(?:GET|POST|REQUEST)\[\s*['\"](\w+)", src))),
                           writes=None, probe="manual", probe_reason="any request would run it")
-            self.sig(ep, "standalone-script", "high", "Standalone PHP file: reachable if the docroot is the Magento root or it is copied to pub/")
+            if re.search(r"PHP_SAPI|php_sapi_name\s*\(", src):
+                self.sig(ep, "standalone-script", "low", "Standalone PHP file that checks PHP_SAPI: confirm it stops a web request")
+            else:
+                self.sig(ep, "standalone-script", "high", "Standalone PHP file: reachable if the docroot is the Magento root or it is copied to pub/")
 
     def scan_sinks(self):
         for group in (self.php, self.templates):
             for rel, src in group.items():
                 # in a template only the PHP blocks count; inline JS has its own eval()
                 php = php_only(src) if group is self.templates else src
-                for code, sev, rx, msg in SINKS:
+                for code, base_sev, rx, base_msg in SINKS:
                     for m in rx.finditer(php):
+                        sev, msg = self.weigh(code, base_sev, base_msg, rel, php, m)
+                        if sev is None:
+                            continue
                         if code == "sql-concat" and re.search(r"(?i)\$\w*(table|column|field|alias)\w*\W*$", m.group(0) + src[m.end():m.end() + 30].split(".")[0]):
                             self.sink(code, "medium", rel, src, m.start(), "SQL built with an interpolated identifier")
                             continue
@@ -683,6 +736,8 @@ class Scanner:
                 expr = m.group(1).strip()
                 if re.match(r"(__\(|\$\w+->(get\w*Html|getUrl|getViewFileUrl|getJsLayout|getChild\w*|toHtml|getFormKey|renderTag|getJsonConfig)|/\*|count\()", expr):
                     continue
+                if LITERAL_TERNARY.match(expr):
+                    continue
                 if "escape" not in expr and "$" in expr:
                     self.sink("unescaped-output", "medium", rel, src, m.start(), "Template prints a value without an Escaper call")
         for area, p in self.etc_files("system.xml"):
@@ -696,8 +751,56 @@ class Scanner:
                                            line=line_of(raw, max(pos, 0)), message="Secret setting without the Encrypted backend model",
                                            text=f.get("id")))
 
+    @staticmethod
+    def sql_parts_safe(rest):
+        """True if every variable joined into the first argument is quoted, cast or a table name."""
+        depth, quote, end, i = 0, None, len(rest), rest.find("(")
+        while i < len(rest):
+            c = rest[i]
+            if quote:
+                if c == "\\":
+                    i += 1
+                elif c == quote:
+                    quote = None
+            elif c in "'\"":
+                quote = c
+            elif c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            if not quote and (depth == 0 or (c == "," and depth == 1)):
+                end = i
+                break
+            i += 1
+        arg = re.sub(r"'(?:\\.|[^'\\])*'", "''", rest[rest.find("(") + 1:end])
+        joined = [m for m in re.finditer(r"\.\s*\(?\s*(?:\(int\)\s*)?\$\w|\{\$|(?<=[\w\s=`'])\$\w", arg)
+                  if m.group(0)[0] in ".{" or arg.count('"', 0, m.start()) % 2]
+        return bool(joined) and len(joined) == len(SAFE_SQL_PART.findall(arg))
+
+    @staticmethod
+    def weigh(code, sev, msg, rel, php, m):
+        """Lower or drop a pattern hit whose own line already explains it."""
+        line = php[php.rfind("\n", 0, m.start()) + 1:(php.find("\n", m.end()) + 1 or len(php) + 1) - 1]
+        if code == "admin-user-write":
+            if re.match(r"\s*use\s", line) and not USER_WRITE.search(php):
+                return None, msg
+            if not USER_WRITE.search(php):
+                return "low", "Reads admin user accounts; no write call in this file"
+        if code == "weak-token" and re.search(r"cache|etag|checksum|(?<![a-z])key\w*\s*=\s*(md5|sha1|crc32)", line, re.I) \
+                and not re.search(r"token|secret|nonce|passw|(api|access|private|reset|secure)_?key", line, re.I):
+            return None, msg
+        if code == "file-write" and OPEN_MODE.search(php[m.start():m.start() + 200].split(";")[0]):
+            return None, msg
+        if code == "ssrf-candidate" and "/Console/" in "/" + rel:
+            return "low", msg + " (command line only)"
+        if code == "sql-concat" and Scanner.sql_parts_safe(php[m.start():]):
+            return "low", "SQL joined only with quoted, cast or table-name parts"
+        return sev, msg
+
     def sink(self, code, sev, rel, src, pos, msg, redact=False):
         line = line_of(src, pos)
+        if any(s["code"] == code and s["file"] == rel and s["line"] == line for s in self.sinks[-50:]):
+            return
         text = "(value withheld)" if redact else src.splitlines()[line - 1].strip()[:160]
         self.sinks.append(dict(code=code, severity=sev, file=rel, line=line, message=msg, text=text))
 
@@ -771,11 +874,11 @@ def to_md(result):
                 f"{info['php_files']} PHP files · {info['templates']} templates", "",
                 "Signals are leads to verify, not findings.", "", "## Endpoints", ""]
         if m["endpoints"]:
-            out += ["| id | type | method | path | auth | params | signals | live check |", "|---|---|---|---|---|---|---|---|"]
+            out += ["| id | type | method | path | auth | guard seen at | params | signals | live check |", "|---|---|---|---|---|---|---|---|---|"]
             for e in sorted(m["endpoints"], key=lambda e: min([SEV[s["severity"]] for s in e["signals"]] or [9])):
                 sig = ", ".join(f"{s['severity']}:{s['code']}" for s in e["signals"]) or "-"
                 out.append("| " + " | ".join(esc(x) for x in (
-                    e["id"], e["type"], ",".join(e["methods"]), f"`{e['path']}`", e["auth"], ", ".join(e["params"]) or "-", sig, e["probe"])) + " |")
+                    e["id"], e["type"], ",".join(e["methods"]), f"`{e['path']}`", e["auth"], e.get("guard") or "-", ", ".join(e["params"]) or "-", sig, e["probe"])) + " |")
         else:
             out.append("None found.")
         flagged = [e for e in m["endpoints"] if any(SEV[s["severity"]] <= 2 for s in e["signals"])]

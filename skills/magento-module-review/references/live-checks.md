@@ -17,7 +17,7 @@ The target is somebody's trading store. Before sending anything:
 - Show the `--dry-run` list. It is the exact set of requests.
 
 What the script guarantees: GET/HEAD only, except GraphQL documents that cannot
-validate; no redirects followed; only the configured hosts; one request per
+validate or that lack a required variable; no redirects followed; only the configured hosts; one request per
 second and 150 in total by default; values from responses are never stored, only
 status, timing, headers and JSON key names. Each GraphQL check leaves one
 validation error in the store's log. Keep to the same limits if you add a
@@ -61,6 +61,34 @@ For one or two endpoints, use flags: `--url`, repeated `--endpoint "GET
 | `expect` | status or list; anything else is `medium` |
 | `send` | needed, with `--active`, for a declared write request. The script sends it as written, so the user must confirm that exact request and its effect |
 
+### A store that accepts known GraphQL documents only
+
+Some storefronts put an allow-list (persisted queries) in front of GraphQL. The
+normal check then reads `blocked`, because its own documents are refused too. If
+you have the storefront's source, copy its exact documents into a file and pass
+`--documents documents.json`:
+
+```json
+{
+  "control": "query GetStoreConfig { storeConfig { store_name } }",
+  "documents": [
+    {"name": "cancel order", "query": "mutation CancelOrder($id: ID!) { … }"},
+    {"name": "file by id", "query": "query FileById($id: ID!) { … }", "server_only": true}
+  ]
+}
+```
+
+- Each document must match the storefront's word for word, fragments included.
+- It is sent without variables. GraphQL refuses a missing required variable
+  before it runs anything, so a document without one is not sent.
+- `control` is a harmless public query of the same storefront. If it returns no
+  data, the rest means nothing and is not sent.
+- `server_only` marks a document that only the storefront's server should use:
+  accepted from outside is `high`.
+- "Accepted" proves the document is public, not that its login check is missing.
+- This tests the allow-list, not Magento behind it. If Magento has an address of
+  its own, check that one too.
+
 `--endpoints` takes the scanner output. Without it only declared endpoints are
 checked, so a shop can be checked with no source at hand.
 
@@ -89,6 +117,8 @@ Facts behind the checks, from core source:
   routes included, with other modules' overrides applied.
 - GraphQL validates the whole document before executing. Outside developer mode
   only the first error is returned, hence one request per field.
+- A redirect is recorded with its parameter names. Values are kept only when they
+  are plain words, such as `reason=unauthenticated`.
 - An exit code of 3 or `"complete": false` means endpoints were left unchecked.
 
 ## 4 · Checks the script leaves to recipes

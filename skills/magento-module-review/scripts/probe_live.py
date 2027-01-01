@@ -10,6 +10,9 @@ What it sends, and nothing else:
     protected without calling them
   * GraphQL documents that select a field no schema has. GraphQL validates
     before it executes, so not even a mutation can run
+  * with --documents: the GraphQL documents you supply, word for word and without
+    variables. One is sent only if it declares a required variable, so it is
+    refused before it runs. For stores that accept known documents only
   * a declared POST/PUT/PATCH/DELETE only with "send": true on it AND --active
 
 It never enumerates ids, sends no attack payloads, does not follow redirects,
@@ -29,7 +32,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 UA = "module-review-probe/1.0"
 BOGUS = "moduleReviewProbeNoSuchField"
@@ -45,6 +48,28 @@ LEAK = [
 ]
 PII_KEY = re.compile(r"(e?mail|telephone|phone|street|postcode|lastname|firstname|dob|taxvat|vat_id|passw|secret|token|api_?key|"
                      r"cc_|iban|remote_ip|customer_id|private)", re.I)
+
+
+def needs_variable(doc):
+    """True if this document cannot execute without variables.
+
+    It must hold exactly one operation, and that operation must declare a
+    variable of a non-null type without a default.
+    """
+    text = re.sub(r'"""(?:\\"""|.)*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*', " ", doc, flags=re.S)
+    depth, top = 0, []
+    for c in text:
+        depth -= c == "}"
+        if depth == 0:
+            top.append(c)
+        depth += c == "{"
+    head = re.sub(r"\bfragment\s+\w+\s+on\s+\w+[^}]*\}", " ", "".join(top))
+    # only "{" closes nothing at top level, so the variable list is all in head
+    ops = re.findall(r"\b(?:query|mutation|subscription)\b(?=\s*(?:\w+\s*)?[({@])", head)
+    if len(ops) != 1 or head.count("}") != 1:
+        return False
+    variables = re.search(r"\b(?:query|mutation)\s*\w*\s*\(([^)]*)\)", head)
+    return bool(variables and re.search(r"\$\w+\s*:\s*[\[\]\w!\s]*!\s*(?=,|\$|@|$)", variables.group(1)))
 
 
 class Budget(Exception):
@@ -158,6 +183,10 @@ def observe(r):
     if h.get("location"):
         loc = urlsplit(h["location"])
         obs["redirect"] = (loc.netloc + loc.path)[:160]
+        if loc.query:
+            # a reason or error code explains the redirect; anything else may be a token
+            obs["redirect_query"] = {k[:40]: v if re.fullmatch(r"[a-z_]{1,24}", v) else "(withheld)"
+                                     for k, v in parse_qsl(loc.query, keep_blank_values=True)[:10]}
     for k in ("cache-control", "x-magento-cache-debug", "x-cache", "cf-cache-status", "age"):
         if k in h:
             obs[k] = h[k][:120]
@@ -186,12 +215,14 @@ def template_url(path, params):
 
 
 class Probe:
-    def __init__(self, cfg, scan, client, active):
+    def __init__(self, cfg, scan, client, active, docs=None):
+        self.docs = docs or {}
         self.cfg, self.scan, self.c, self.active = cfg, scan, client, active
         self.base = cfg["base_url"].rstrip("/")
         self.store = cfg.get("store_code") or "default"
         self.rest = (cfg.get("rest_url") or self.base + "/rest").rstrip("/")
         self.gql = cfg.get("graphql_url") or self.base + "/graphql"
+        self.gql_path = urlsplit(self.gql).path or "/"
         self.admin = (cfg.get("admin_path") or "").strip("/")
         self.params = cfg.get("params") or {}
         self.results, self.not_found = [], None
@@ -223,6 +254,12 @@ class Probe:
             else:
                 url, why = self.target(e)
                 rows.append(("GET", url, i) if url else ("-", e["path"], f"{i} not sent: {why}"))
+        if self.docs:
+            rows.append(("POST", self.gql, "unknown document: shows how this store refuses one"))
+            rows.append(("POST", self.gql, "control document: must return data"))
+        for d in self.docs.get("documents") or []:
+            ok = needs_variable(d["query"])
+            rows.append(("POST" if ok else "-", self.gql, f"document {d['name']}" + (", no variables: cannot run" if ok else " not sent: it has no required variable, so it would run")))
         for d in self.cfg.get("endpoints") or []:
             url, why = self.declared_target(d)
             rows.append((d["method"], url or d["path"], "declared" if url else f"declared, not sent: {why}"))
@@ -289,6 +326,8 @@ class Probe:
                 self.page(i, e)
             else:
                 self.add(i, e["type"], ",".join(e["methods"]), e["path"], "skipped", e.get("probe_reason") or "manual")
+        if self.docs:
+            self.documents()
         for n, d in enumerate(self.cfg.get("endpoints") or [], 1):
             self.declared(f"D{n}", d)
         return True
@@ -362,12 +401,15 @@ class Probe:
             r, obs, issues, errors, ran = self.gql_errors("{ __typename %s }" % BOGUS)
             self.gql_ready = not ran and any(BOGUS in m for m in errors)
             note = "validates before executing" if self.gql_ready else \
-                "does not report validation errors as Magento does (allow-list, proxy or WAF): GraphQL checks stopped" + \
+                "does not report validation errors as Magento does (allow-list, proxy or WAF): GraphQL checks stopped; " \
+                "if the store accepts known documents only, pass them with --documents" + \
                 (f" ({challenge(r)})" if challenge(r) else "")
-            self.add("-", "graphql", "POST", "/graphql", "info" if self.gql_ready else "blocked", note, obs, issues)
+            if not self.gql_ready and obs.get("status") == 404:
+                note = "no GraphQL at this address: pass --graphql-url if the store serves it elsewhere"
+            self.add("-", "graphql", "POST", self.gql_path, "info" if self.gql_ready else "blocked", note, obs, issues)
             if self.gql_ready:
                 r, obs, _, errors, ran = self.gql_errors("{ __schema { queryType { name } } }")
-                self.add("-", "graphql", "POST", "/graphql", "low" if ran else "ok",
+                self.add("-", "graphql", "POST", self.gql_path, "low" if ran else "ok",
                          "introspection is open to everyone" if ran else "introspection refused", obs)
         if not self.gql_ready:
             self.add(i, "graphql", op, name, "blocked", "GraphQL endpoint could not be checked safely")
@@ -386,6 +428,41 @@ class Probe:
                      "live" + (f"; verify static lead {risky[0]['code']}" if risky else ""), obs)
         else:
             self.add(i, "graphql", op, name, "blocked" if challenge(r) else "unknown", challenge(r) or "answer not understood", obs)
+
+    def documents(self):
+        """Ask an allow-list which known documents it accepts, without running one."""
+        def ask(doc):
+            r, obs, issues, errors, ran = self.gql_errors(doc)
+            obs.pop("json_keys", None)
+            return r, obs, issues, errors, ran
+        r, obs, issues, errors, ran = ask("query ModuleReviewUnknown { %s }" % BOGUS)
+        refusal = (r["status"], errors[:1])
+        self.add("-", "document", "POST", "unknown document", "unknown" if ran else "info",
+                 f"refused with: {(errors or ['no message'])[0][:120]}", obs, issues)
+        r, obs, issues, errors, ran = ask(self.docs["control"])
+        self.add("-", "document", "POST", "control document", "info" if ran else "blocked",
+                 "returns data" if ran else "returns no data: results below would mean nothing, documents not sent", obs, issues)
+        if not ran:
+            return
+        for n, d in enumerate(self.docs["documents"], 1):
+            i, name = f"G{n}", d["name"]
+            if not needs_variable(d["query"]):
+                self.add(i, "document", "POST", name, "skipped", "has no required variable, so it would run")
+                continue
+            r, obs, issues, errors, ran = ask(d["query"])
+            first = (errors or [""])[0]
+            if ran:
+                self.add(i, "document", "POST", name, "unknown", "returned data without its required variable: document checks stopped", obs, issues)
+                return
+            if (r["status"], errors[:1]) == refusal and BOGUS not in first:
+                v, note = "absent", "not accepted from anonymous callers"
+            elif re.search(r"Variable .*required.* not provided", first):
+                v, note = ("high" if d.get("server_only") else "info"), "accepted from anonymous callers; not run, so the login check behind it was not seen"
+            elif challenge(r):
+                v, note = "blocked", challenge(r)
+            else:
+                v, note = "unknown", f"answered: {first[:120]}"
+            self.add(i, "document", "POST", name, v, note, obs, issues)
 
     def page(self, i, e):
         url, why = self.target(e)
@@ -490,6 +567,7 @@ def main():
     ap.add_argument("--config", help="JSON file, see references/live-checks.md")
     ap.add_argument("--url", help="store base URL")
     ap.add_argument("--endpoints", help="output of scan_endpoints.py")
+    ap.add_argument("--documents", help="JSON file with known GraphQL documents, see references/live-checks.md")
     ap.add_argument("--endpoint", action="append", default=[], metavar='"GET /path"', help="extra endpoint; repeatable")
     ap.add_argument("--param", action="append", default=[], metavar="name=value", help="value for :name in paths; use test-account data")
     ap.add_argument("--store-code")
@@ -510,8 +588,18 @@ def main():
     if a.endpoints:
         with open(a.endpoints, encoding="utf-8") as fh:
             scan = json.load(fh)
+    docs = None
+    if a.documents:
+        with open(a.documents, encoding="utf-8") as fh:
+            docs = json.load(fh)
+        if not re.match(r"\s*(query\b|\{)", docs.get("control") or ""):
+            sys.exit("--documents: \"control\" must be a query this store answers for everyone")
+        if re.search(r"\bmutation\b", docs["control"]):
+            sys.exit("--documents: the control document must not hold a mutation")
+        if not all(d.get("name") and d.get("query") for d in docs.get("documents") or [{}]):
+            sys.exit("--documents: every entry needs \"name\" and \"query\"")
     if a.dry_run:
-        probe = Probe(cfg, scan, None, a.active)
+        probe = Probe(cfg, scan, None, a.active, docs)
         rows = probe.plan()
         for method, url, why in rows:
             shown = url.replace("/" + probe.admin + "/", "/{admin}/") if probe.admin else url
@@ -523,7 +611,7 @@ def main():
     for d in cfg["endpoints"]:
         env_headers(d.get("headers_env"), d["path"])  # fail before the first request, not halfway
     client = Client(cfg, max(a.delay, 0), a.max_requests, a.timeout, a.ca_bundle or os.environ.get("SSL_CERT_FILE"))
-    probe = Probe(cfg, scan, client, a.active)
+    probe = Probe(cfg, scan, client, a.active, docs)
     complete = True
     try:
         complete = probe.run()

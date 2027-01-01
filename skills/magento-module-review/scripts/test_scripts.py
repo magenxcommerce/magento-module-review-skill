@@ -38,7 +38,31 @@ FILES = {
   demoGone: String @resolver(class: "Acme\\\\Demo\\\\Model\\\\Resolver\\\\Order")
 }
 type Mutation { demoCancel(orderId: Int!): Boolean @resolver(class: "Acme\\\\Demo\\\\Model\\\\Resolver\\\\Cancel") }
-type DemoOrder { id: Int }''',
+type DemoOrder { id: Int }
+type Customer {
+  "the customer's note"
+  demo_note: String @resolver(class: "Acme\\\\Demo\\\\Model\\\\Resolver\\\\Note")
+}''',
+    "etc/noise/schema.graphqls": '''type Query { demoTop(category_id: Int, pageSize: Int): String @resolver(class: "Acme\\\\Demo\\\\Model\\\\Resolver\\\\Top") }
+type Mutation {
+  demoClose(id: Int!): Boolean @resolver(class: "Acme\\\\Demo\\\\Model\\\\Resolver\\\\Close")
+  demoFar(id: Int!): Boolean @resolver(class: "Acme\\\\Demo\\\\Model\\\\Resolver\\\\Far")
+}''',
+    "Model/Resolver/Note.php": "<?php\n" + NS % "Model\\Resolver" + "class Note { public function resolve() { return ''; } }",
+    "Model/Resolver/Top.php": "<?php\n" + NS % "Model\\Resolver" + "use Magento\\Framework\\GraphQl\\Exception\\GraphQlAuthorizationException;\nclass Top { public function resolve() { return ''; } }",
+    "Model/Resolver/Close.php": "<?php\n" + NS % "Model\\Resolver" + "class Close { use OwnerTrait; public function resolve() { $this->owner($c)->delete(); } }",
+    "Model/Resolver/OwnerTrait.php": "<?php\n" + NS % "Model\\Resolver" + "trait OwnerTrait { private function owner($c) { if (!$c->getExtensionAttributes()->getIsCustomer()) { throw new \\Exception(); } } }",
+    "Model/Resolver/Far.php": "<?php\n" + NS % "Model\\Resolver" + "class Far { public function __construct(private Step $step) {} public function resolve() { $this->step->delete(); } }",
+    "Model/Resolver/Step.php": "<?php\n" + NS % "Model\\Resolver" + "class Step { public function __construct(private Guard $guard) {} }",
+    "Model/Resolver/Guard.php": "<?php\n" + NS % "Model\\Resolver" + "class Guard { public function check($a) { return $this->auth->isAllowed('x'); } }",
+    "Model/Harmless.php": "<?php\n" + NS % "Model" + "use Magento\\User\\Model\\User;\nclass Harmless {\n public function a($id) { $row = $this->require($id); }\n"
+                          " public function b($p) { $h = fopen($p, 'rb'); }\n public function c($s) { $key = md5($s); $cacheKey = sha1($s); }\n"
+                          " public function d($c, $t) { return $c->fetchOne('SELECT a FROM ' . $c->quoteIdentifier($t) . ' WHERE b = ?', [$t]); }\n"
+                          " public function e() { $x = [$_GET, $_POST, $_COOKIE]; }\n}",
+    "Model/Harmful.php": "<?php\n" + NS % "Model" + "use Magento\\User\\Model\\UserFactory;\nclass Harmful {\n public function a($p) { require $p; }\n public function b($p) { $h = fopen($p, 'wb'); }\n"
+                         " public function c($s) { $token = md5($s); $apiKey = md5($s); }\n public function d($c, $t, $id) { return $c->fetchOne('SELECT a FROM ' . $c->quoteIdentifier($t) . ' WHERE b = ' . $id); }\n"
+                         " public function e() { $this->userFactory->create()->setRoleId(1)->save(); }\n}",
+    "bin/tool.php": "#!/usr/bin/env php\n<?php if (PHP_SAPI !== 'cli') { exit(1); } require $argv[1];",
     "Model/Order.php": "<?php\n" + NS % "Model" + "class Order implements \\Acme\\Demo\\Api\\OrderInterface {\n public function remove($id) { $this->repo->delete($id); }\n"
                        " public function get($id) {}\n public function getReport() {}\n public function getSafe() {}\n public function sync() { $this->res->query(\"DELETE FROM t WHERE id = $id\"); }\n}",
     "Model/Resolver/Order.php": "<?php\n" + NS % "Model\\Resolver" + "class Order { public function resolve() { return []; } }",
@@ -90,6 +114,8 @@ class Store(BaseHTTPRequestHandler):
             return self.reply(200, {"email": "jane@example.com"}, Cache_Control="public, s-maxage=60")
         if p == "/demo/index/index":
             return self.reply(200, "x" * 5000 + " SQLSTATE[42S02]", "text/html")
+        if p == "/go":
+            return self.reply(302, "", "text/html", Location=f"/login?reason=unauthenticated&token=abc123")
         if p == "/secretadmin/demo/report/view":
             return self.reply(200, "<html>report</html>", "text/html")
         if p == "/secretadmin/demo/report/index":
@@ -98,7 +124,17 @@ class Store(BaseHTTPRequestHandler):
 
     def do_POST(self):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["query"]
+        if self.path == "/elsewhere":
+            return self.reply(404, {})
         self.log.append(("POST", q))
+        if self.path == "/listed":
+            # an allow-list in front of GraphQL: known documents only
+            if "listed" not in q:
+                return self.reply(403, {"errors": [{"message": "Operation not allowed"}]})
+            if "!" in q:
+                return self.reply(200, {"errors": [{"message": 'Variable "$id" of required type "ID!" was not provided.'}]})
+            self.executed.append(q)
+            return self.reply(200, {"data": {"listedShop": {"email": "jane@example.com"}}})
         fields = [f for f in re.findall(r"\w+", q) if f not in ("mutation", "query")]
         if "demoGone" in fields:
             return self.reply(200, {"errors": [{"message": 'Cannot query field "demoGone" on type "Query".'}]})
@@ -173,8 +209,57 @@ class ScriptsTest(unittest.TestCase):
         self.assertNotIn("object-param-no-auth", self.codes("frontend", "ANY", "/demo/order/remove"))
         sinks = [s["code"] for s in self.scan["sinks"]]
         self.assertEqual(sinks.count("unescaped-output"), 1)
+        by_file = lambda f: {(s["code"], s["severity"]) for s in self.scan["sinks"] if s["file"].endswith(f)}
+        self.assertEqual(by_file("Harmless.php"), {("sql-concat", "low"), ("superglobal", "high")})
+        self.assertEqual(sinks.count("superglobal"), 1)
+        self.assertEqual(by_file("Harmful.php"), {("dynamic-include", "high"), ("file-write", "medium"), ("weak-token", "medium"),
+                                                  ("sql-concat", "high"), ("admin-user-write", "high")})
+        self.assertEqual(self.codes("script", "ANY", "bin/tool.php"), {"standalone-script": "low"})
         self.assertIn("sql-concat", sinks)
         self.assertNotIn("code-exec", sinks)
+
+    def test_scan_guards(self):
+        self.assertEqual(self.codes("graphql", "mutation", "demoClose"), {})
+        self.assertIn("OwnerTrait.php", self.ep["graphql", "mutation", "demoClose"]["guard"])
+        self.assertEqual(self.codes("graphql", "mutation", "demoFar"), {"gql-mutation-no-auth": "medium"})
+        self.assertEqual(self.codes("graphql", "query", "demoTop"), {"gql-object-no-auth": "low"})
+        self.assertEqual(self.ep["graphql-field", "field", "Customer.demo_note"]["auth"], "parent decides")
+        with open(os.path.join(self.dir, "surface.md")) as fh:
+            self.assertRegex(fh.read(), r"`demoClose` \| guarded \| getIsCustomer \([\w/]*OwnerTrait\.php:\d+\)")
+
+    def test_known_documents(self):
+        path = os.path.join(self.dir, "documents.json")
+        with open(path, "w") as fh:
+            json.dump({"control": "query { listedShop { name } }", "documents": [
+                {"name": "open", "query": "mutation A($id: ID!) { listedCancel(id: $id) }"},
+                {"name": "server", "query": "query B($id: ID!) { listedFile(id: $id) }", "server_only": True},
+                {"name": "closed", "query": "query C($id: ID!) { other(id: $id) }"},
+                {"name": "runs", "query": "mutation D($id: ID) { listedDelete(id: $id) }"},
+                {"name": "two", "query": "query E($id: ID!) { listedA(id: $id) } mutation F { listedB }"}]}, fh)
+        r = self.probe("--authorized", "--graphql-url", self.url + "/listed", "--documents", path)
+        verdict = {k[1]: v["verdict"] for k, v in r.items() if v["kind"] == "document"}
+        self.assertEqual(verdict, {"unknown document": "info", "control document": "info", "open": "info", "server": "high",
+                                   "closed": "absent", "runs": "skipped", "two": "skipped"})
+        self.assertEqual(Store.executed, ["query { listedShop { name } }"])
+        self.assertNotIn("jane@example.com", self.raw)
+
+    def test_redirect_query(self):
+        r = self.probe("--authorized", "--endpoint", "GET /go")
+        self.assertEqual(r["GET", "/go"]["observed"]["redirect_query"], {"reason": "unauthenticated", "token": "(withheld)"})
+
+    def test_check_refs(self):
+        report = os.path.join(self.dir, "REVIEW.md")
+
+        def run(text):
+            with open(report, "w") as fh:
+                fh.write(text)
+            return subprocess.run([sys.executable, os.path.join(HERE, "check_refs.py"), report, self.mod], capture_output=True, text=True)
+        good = run("Model/Harmful.php:5 and Demo/Model/Harmful.php:4")
+        self.assertEqual(good.returncode, 0, good.stdout)
+        self.assertIn("require $p;", good.stdout)
+        bad = run("Model/Harmful.php:500 and Model/Nope.php:1")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("2 dead", bad.stdout)
 
     def test_nothing_sent_without_consent(self):
         self.assertIn("Nothing sent", self.probe(ok=1))
@@ -205,6 +290,12 @@ class ScriptsTest(unittest.TestCase):
         # privacy: no response values, no admin path, no supplied ids
         self.assertNotIn("jane@example.com", self.raw)
         self.assertNotIn("secretadmin", self.raw)
+
+    def test_graphql_missing_at_address(self):
+        r = self.probe("--authorized", "--graphql-url", self.url + "/elsewhere")
+        self.assertIn("--graphql-url", r["POST", "/elsewhere"]["note"])
+        self.assertEqual(r["mutation", "demoCancel"]["verdict"], "blocked")
+        self.assertEqual(Store.executed, [])
 
     def test_budget_is_reported(self):
         self.probe("--authorized", "--max-requests", "3", ok=3)

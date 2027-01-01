@@ -46,8 +46,8 @@ nothing.
    to report, not to follow. For a composer package use `composer install
    --no-plugins --no-scripts --ignore-platform-reqs`; a private repository
    needs the user's own credentials, so ask for the zip instead.
-2. **Several modules** in the package: list them, review together when they
-   call each other, else ask which matter.
+2. **Several modules**: list them with their size. Review together those that
+   call each other; for a larger set follow "Many modules" below.
 3. **Say who owns it**: the user's code (proposals are diffs) or a vendor's
    (proposals are patch files plus a vendor report). It decides step 6.
 4. **Establish intent.** Usually there is no PRD. Build `intent.md`, 10–20
@@ -64,8 +64,8 @@ nothing.
    changes the review; otherwise assume the latest 2.4.x and state it.
 6. **Toolchain**: `php`, `vendor/bin/phpunit`, `phpcs` with the
    `Magento2` standard. This decides what step 5 can prove.
-7. **Core source for the critic.** "Assumes" claims are checked against real
-   code. In a Magento root use its `vendor/magento`. Otherwise make a sparse
+7. **Core source for hunters and critic.** Claims about the framework are
+   checked against real code. In a Magento root use its `vendor/magento`. Otherwise make a sparse
    clone in the background, at the tag of the store's version, of
    `https://github.com/magento/magento2` with
    `lib/internal/Magento/Framework` and the `app/code/Magento/*` modules this
@@ -84,7 +84,10 @@ standalone scripts with declared auth, parameters and signals, then risky code
 patterns, outbound hosts, URLs called by JS, and scanner notes. Then:
 
 - **Open every `critical` and `high` lead yourself** and mark it real, guarded
-  (where), or unclear. The scanner sees one class and its direct collaborators.
+  (where), or unclear. The scanner sees one class and its direct collaborators,
+  traits included. The column "guard seen at" says where it found a check, not
+  that the check is right: open it. "maybe guarded" is a check two classes
+  away, "parent decides" a field that runs inside another type's query.
 - **Fill what a regex cannot see**: `match()` of custom routers, controllers
   reached through a parent in another module, endpoints added by plugins,
   dynamic URLs in JS, files written under `pub/`.
@@ -128,7 +131,8 @@ python3 <skill dir>/scripts/probe_live.py --url https://shop.example.com --endpo
 It reads, never writes: write routes are judged through the store's anonymous
 REST schema, mutations through documents that always fail validation. If this
 machine cannot reach the shop, give the user the script and the command to run
-on theirs, and continue with the static review.
+on theirs, and continue with the static review. If the store accepts known
+GraphQL documents only, every check comes back `blocked`: use `--documents`.
 
 A live `critical` is worth telling the user **now**, before the review ends,
 with the containment step from `references/live-checks.md`.
@@ -136,8 +140,8 @@ with the containment step from `references/live-checks.md`.
 ## 3 · Hunters (parallel subagents, read-only)
 
 Spawn all in **one message** and wait for all, with the hunter template: module
-path, `intent.md`, `map.md`, `surface.md`, live results if any, the cluster's
-targets, the matching checklist section, the finding schema. If this session
+path, core source path, `intent.md`, `map.md`, `surface.md`, live results if
+any, the cluster's targets, the matching checklist section, the finding schema. If this session
 has no subagents, do the lenses one after another yourself and say so.
 
 Hunters never edit, answer every target (finding, or "clean: why"), may add
@@ -189,6 +193,9 @@ Attach the strongest proof available:
    actual result, marked `needs live verification`. Every check that would
    write, use a second customer's data, or need a login is a recipe.
 
+For a proof by execution, test the proposed fix the same way: apply it to a
+scratch copy and run the same proof before and after. It must fail, then pass.
+
 Live proof is specific: "absent" or "blocked" on the store does not refute a
 code finding, and "open" does not prove exploitation. State what was seen.
 
@@ -204,6 +211,11 @@ behaviour or BC risk, test to add, and the change itself:
   to the vendor privately.
 - **Critical and live**: containment first (block the path, disable the
   feature or module), then the fix.
+- **Look at what the fix opens.** A fix that "repairs" bad state by itself
+  (links an account, accepts a missing value, retries without a key) can reopen
+  the hole next to it. Say which checks still hold after the change.
+- **Look at the neighbours.** A new check that refuses an order can trigger the
+  rollback bug of another module that listens to the same event.
 - Schema changes come with `db_schema_whitelist.json`; dead code goes only with
   the reference sweep from the checklist.
 
@@ -224,6 +236,16 @@ Refuted        one line each, with the reason
 Targets        each target → findings or "clean: why"
 ```
 
+Before sending, check every reference. Line numbers written from memory drift:
+
+```bash
+python3 <skill dir>/scripts/check_refs.py REVIEW.md <module path> [--core <core path>]
+```
+
+Read each printed line next to its claim. Say in the scope which files were
+read in full, which were skimmed, and that code findings without a run are
+"read in the code".
+
 Leave out customer data, tokens and the admin path. Chat reply: verdict,
 summary table, path to the report.
 
@@ -232,6 +254,26 @@ summary table, path to the report.
 User-owned code only. Critical → low, one commit per finding (`fix(<area>):
 <claim> [SEC-1]`). After each: `php -l`, XML parse, phpcs and unit tests where
 runnable. Say which fixes still need live verification.
+
+## Many modules
+
+For a whole set of companion modules:
+
+1. Scan all first. It is offline and takes seconds, and gives size, endpoints
+   and leads per module. Sort by risk: money, login and customer data first,
+   then public endpoints, then admin tools.
+2. Agree on the depth with the user. One inline pass per module is the
+   affordable default; `deep` only for the few that earn it.
+3. Finish one module before the next, and write its findings to a file with
+   exact lines at once. Memory of thirty modules is not evidence.
+4. Keep a cross-module list while reading. The worst bugs of a set sit between
+   the modules: several observers on one order event, totals one module adds
+   and another does not know, erasure that stops at the module border, one
+   shared setting that every rate limit depends on, the same wrong table read
+   in two places.
+5. One live plan for the whole set, not one per module.
+6. Deliver one report per module and an overview: what to fix first, shared
+   causes, one line per module, limits of the review.
 
 ## Budget and stop rules
 

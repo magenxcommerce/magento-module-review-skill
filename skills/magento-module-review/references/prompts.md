@@ -19,6 +19,7 @@ What the module promises, each with its source (there may be no PRD):
 {{INTENT_MD}}
 Wiring map (who calls what, hot paths, trust boundaries, state):
 {{MAP_MD}}
+Magento core and library source (reference, never execute): {{CORE_SRC_PATH_OR_NONE}}
 Endpoints and scanner leads (regex leads, often wrong; verify each you use):
 {{SURFACE_MD}}
 Live results, if any (what an anonymous caller saw):
@@ -37,8 +38,9 @@ Method:
    No trigger, no finding. "Could be a problem" is not a finding.
 3. Judge against the promises. If the only source of a promise is the code
    itself, a mismatch is a question for the owner: use severity "question".
-4. When your claim depends on framework behaviour you did not read, put it in
-   "assumes" so a critic can check it.
+4. When your claim depends on framework or library behaviour, read it in the
+   core source and cite file:line. What you could not read goes in "assumes" so
+   a critic can check it.
 5. No style, naming or formatting unless it changes behaviour.
 
 Output: only a JSON array, no prose before or after.
