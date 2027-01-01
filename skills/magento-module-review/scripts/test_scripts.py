@@ -98,6 +98,8 @@ class Store(BaseHTTPRequestHandler):
 
     def do_POST(self):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["query"]
+        if self.path == "/elsewhere":
+            return self.reply(404, {})
         self.log.append(("POST", q))
         fields = [f for f in re.findall(r"\w+", q) if f not in ("mutation", "query")]
         if "demoGone" in fields:
@@ -205,6 +207,12 @@ class ScriptsTest(unittest.TestCase):
         # privacy: no response values, no admin path, no supplied ids
         self.assertNotIn("jane@example.com", self.raw)
         self.assertNotIn("secretadmin", self.raw)
+
+    def test_graphql_missing_at_address(self):
+        r = self.probe("--authorized", "--graphql-url", self.url + "/elsewhere")
+        self.assertIn("--graphql-url", r["POST", "/elsewhere"]["note"])
+        self.assertEqual(r["mutation", "demoCancel"]["verdict"], "blocked")
+        self.assertEqual(Store.executed, [])
 
     def test_budget_is_reported(self):
         self.probe("--authorized", "--max-requests", "3", ok=3)

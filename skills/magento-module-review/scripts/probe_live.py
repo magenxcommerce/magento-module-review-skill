@@ -192,6 +192,7 @@ class Probe:
         self.store = cfg.get("store_code") or "default"
         self.rest = (cfg.get("rest_url") or self.base + "/rest").rstrip("/")
         self.gql = cfg.get("graphql_url") or self.base + "/graphql"
+        self.gql_path = urlsplit(self.gql).path or "/"
         self.admin = (cfg.get("admin_path") or "").strip("/")
         self.params = cfg.get("params") or {}
         self.results, self.not_found = [], None
@@ -364,10 +365,12 @@ class Probe:
             note = "validates before executing" if self.gql_ready else \
                 "does not report validation errors as Magento does (allow-list, proxy or WAF): GraphQL checks stopped" + \
                 (f" ({challenge(r)})" if challenge(r) else "")
-            self.add("-", "graphql", "POST", "/graphql", "info" if self.gql_ready else "blocked", note, obs, issues)
+            if not self.gql_ready and obs.get("status") == 404:
+                note = "no GraphQL at this address: pass --graphql-url if the store serves it elsewhere"
+            self.add("-", "graphql", "POST", self.gql_path, "info" if self.gql_ready else "blocked", note, obs, issues)
             if self.gql_ready:
                 r, obs, _, errors, ran = self.gql_errors("{ __schema { queryType { name } } }")
-                self.add("-", "graphql", "POST", "/graphql", "low" if ran else "ok",
+                self.add("-", "graphql", "POST", self.gql_path, "low" if ran else "ok",
                          "introspection is open to everyone" if ran else "introspection refused", obs)
         if not self.gql_ready:
             self.add(i, "graphql", op, name, "blocked", "GraphQL endpoint could not be checked safely")
