@@ -21,11 +21,27 @@ These say where to look; they are not a list to tick through.
   with other extensions; signature behind the installed core version.
 - **Observers**: event exists and fires in that area; `save()` inside a
   `*_save_after` observer recurses; exception inside order placement.
+- **Order placement**: core dispatches `sales_model_service_quote_submit_before`
+  outside its `try`, so an exception there sends **no**
+  `…_submit_failure`. State claimed or points taken on that event stays taken
+  when a later observer refuses the order. List all observers of the event, in
+  load order, across the modules of the store.
+- **After commit**: an event dispatched inside the `try` after `commit()` turns
+  a saved record into an error and rolls back a closed transaction.
 - **Scope**: config read without store id; store id `0` in admin and cron;
   website-level price or stock; emulation not stopped after an exception.
 - **Concurrency**: read-modify-write without an atomic update or lock;
   check-then-insert without a unique key; overlapping crons; duplicate
-  webhooks or double clicks creating two orders, invoices or refunds.
+  webhooks or double clicks creating two orders, invoices or refunds; "run
+  now" in the admin next to the cron without a shared lock.
+- **Jobs that resume**: cursor written to the database but not to the object in
+  memory, so the loop starts again; a skipped row that keeps its place under a
+  `LIMIT` and starves the rest; status "done" saved before the work; a retry
+  that overwrites an error with "skipped"; an idempotency key dropped after a
+  temporary failure.
+- **Errors read as answers**: an empty result after an exception that is cached
+  as a valid page, or taken as "nothing matches" and deletes data; a provider
+  error read as "not our payment"; a missing field read as "secure".
 - **Transactions**: partial state after an exception; external API call inside
   a DB transaction; mail sent before commit.
 - **Install and upgrade**: patches re-runnable, dependencies declared,
@@ -33,7 +49,18 @@ These say where to look; they are not a list to tick through.
   uninstall leaves attributes that point to missing classes and break the
   product or customer page.
 - **Time and money**: server time vs store time zone; base vs order currency;
-  float comparison; tax and discount rounding; partial invoice and refund.
+  float comparison; tax and discount rounding; partial invoice and refund;
+  custom price kept as a number when the cart currency changes; `1.234,56` typed
+  by staff in another locale; index prices are without tax; admin dates are in
+  store time.
+- **Files**: same name overwrites on move; a file shared by a duplicated product
+  is deleted with the first owner; file deleted inside a transaction that rolls
+  back.
+- **Core tables that mislead**: best-seller aggregates leave configurable
+  products out and hold the sold variant; `cataloginventory_stock_item` is not
+  the salable quantity with MSI; a category is visible only if its parents are
+  active too; `LIMIT` before the visibility filter returns too few rows; raw
+  `UPDATE` moves `on update CURRENT_TIMESTAMP` columns.
 - **Nulls**: guest order without customer id, virtual cart without shipping
   address, deleted product, missing translation, empty collection.
 - **Disabled state**: with the feature off, stock behaviour is fully back.
@@ -52,6 +79,8 @@ These say where to look; they are not a list to tick through.
 - `sections.xml` that invalidates every section on common actions.
 - Synchronous calls to outside APIs in page render or checkout: no timeout, no
   fallback when the service is down.
+- Cached answers with a start or end date: nothing purges them at that moment.
+- A public endpoint that starts a PHP session for every anonymous call.
 - Missing index for the actual WHERE or ORDER; long locks on `quote`,
   `sales_order`, stock tables.
 - Cron: full scans each run, no batches, no cleanup of own log tables, heavy
@@ -110,7 +139,20 @@ does it touch, what stops the wrong caller**.
   switch the store off, composer scripts or plugins. Compare the package with
   the vendor's public release where there is one.
 - **Abuse**: mail sending, coupon, gift card, login and lookup endpoints without
-  a rate limit or captcha.
+  a rate limit or captcha; an automatic reply that repeats the visitor's text to
+  an address the visitor chose.
+- **Client address**: a rate limit, allow-list, consent record or log that uses
+  `RemoteAddress`. Since 2.4.9 core's `app/etc/di.xml` lets it read
+  `X-Forwarded-For` first; without `trustedProxies` the visitor chooses the
+  value. Up to 2.4.8 it is `REMOTE_ADDR`, so behind a proxy all visitors share
+  one limit. Check the version and the store's own `di.xml`.
+- **Identity by email**: records joined to an account because the address is the
+  same, while the account never confirmed it (`customer/create_account/confirm`
+  is off by default); guest orders, tickets and sign-in by a provider included.
+- **Masking and price hiding by list**: fields that are not on the list, and the
+  results of write calls, go out unmasked.
+- **Admin links that change data by GET**: only the secret key in the URL
+  protects them.
 
 ## Upkeep: compatibility and dead code
 
@@ -127,7 +169,10 @@ does it touch, what stops the wrong caller**.
   compatibility module or a GraphQL surface?
 - CSP: external scripts and inline JS missing from `csp_whitelist.xml` or a
   nonce; checkout pages enforce CSP in recent versions.
-- Privacy: tables holding personal data without deletion or anonymising.
+- Privacy: tables holding personal data without deletion or anonymising; the
+  module does not react to the store's erasure event, or there is none. An
+  erasure also has to reach quotes, order grids, logs and mail queues.
+- Pagination and other limits whose behaviour changed between Magento versions.
 - Tests present, and whether they test anything.
 
 **Dead code.** Only when *all* of these find nothing, in the module and in other
@@ -152,11 +197,14 @@ Add the rows that fit the module.
 
 | Type | Extra questions |
 |---|---|
+| Returns, rewards, offers | what frees points or offers when the order fails; double count of refunded and requested quantity; totals in invoice, credit memo and documents; free gift that satisfies its own rule or turns into a paid line on reorder |
+| Alerts, marketing mail | unsubscribe link signed, opt-out kept, variants and parent prices, inbound mail dropped but counted as read |
+| Price history, badges | the reference period ends **before** the reduction starts; tax; customer group; scheduled prices |
 | Payment | capture, void, partial refund, currency, failed 3DS return, late webhook after cancel, order and quote state when the customer closes the tab |
 | Shipping, tax | API down or slow at checkout, empty address, multi-package weight, cached rates across addresses, zero-price fallback |
-| Checkout, totals | total collector idempotent on repeated `collectTotals`, order of collectors, invoice and creditmemo counterparts, guest, multishipping, virtual |
+| Checkout, totals | a required choice without options blocks the order, a missing one lets it through; total collector idempotent on repeated `collectTotals`, order of collectors, invoice and creditmemo counterparts, guest, multishipping, virtual |
 | Catalog, search, price | indexers and mview, price in all product types, layered navigation, cache tags, MSI salable quantity |
-| Import, export, ERP sync | batch size, resume after failure, duplicate runs, CSV formulas, file location, partial rows, credentials |
+| Import, export, feeds, ERP sync | deleted and disabled items are sent as such, file name fixed for the whole run, batch size, resume after failure, duplicate runs, CSV formulas, file location, partial rows, credentials |
 | Customer, B2B, GDPR | IDOR, company and shared-catalog limits, deletion and export complete |
 | CMS, blog, forms, reviews | stored XSS into admin and storefront, uploads, spam, template directives in content |
 | Admin tools, SMTP, cron, logs | ACL per action, secrets shown in grids or logs, log growth, sends real mail from staging |

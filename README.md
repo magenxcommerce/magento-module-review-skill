@@ -33,7 +33,8 @@ The scripts need Python 3.8 or later and no packages.
 
 Check only a store you own or are allowed to test. The script shows its request
 plan first and sends nothing without `--authorized`. By default it does not call
-write routes or run mutations, and it stores no response values. See
+write routes or run mutations, and it stores no response values. It can also
+check a storefront that accepts known GraphQL documents only. See
 [live-checks.md](skills/magento-module-review/references/live-checks.md).
 
 ## Test
