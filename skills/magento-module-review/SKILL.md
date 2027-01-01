@@ -64,8 +64,8 @@ nothing.
    changes the review; otherwise assume the latest 2.4.x and state it.
 6. **Toolchain**: `php`, `vendor/bin/phpunit`, `phpcs` with the
    `Magento2` standard. This decides what step 5 can prove.
-7. **Core source for the critic.** "Assumes" claims are checked against real
-   code. In a Magento root use its `vendor/magento`. Otherwise make a sparse
+7. **Core source for hunters and critic.** Claims about the framework are
+   checked against real code. In a Magento root use its `vendor/magento`. Otherwise make a sparse
    clone in the background, at the tag of the store's version, of
    `https://github.com/magento/magento2` with
    `lib/internal/Magento/Framework` and the `app/code/Magento/*` modules this
@@ -136,8 +136,8 @@ with the containment step from `references/live-checks.md`.
 ## 3 · Hunters (parallel subagents, read-only)
 
 Spawn all in **one message** and wait for all, with the hunter template: module
-path, `intent.md`, `map.md`, `surface.md`, live results if any, the cluster's
-targets, the matching checklist section, the finding schema. If this session
+path, core source path, `intent.md`, `map.md`, `surface.md`, live results if
+any, the cluster's targets, the matching checklist section, the finding schema. If this session
 has no subagents, do the lenses one after another yourself and say so.
 
 Hunters never edit, answer every target (finding, or "clean: why"), may add
